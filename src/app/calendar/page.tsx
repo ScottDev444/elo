@@ -25,6 +25,7 @@ const MONTHS = [
 type GroupInfo = {
   id: string;
   name: string;
+  slug: string | null;
   is_local_partner: boolean;
   brand_color: string | null;
 };
@@ -53,19 +54,89 @@ type CalendarPost = {
   group?: GroupInfo | null;
 };
 
-function validBrandColour(value: string | null | undefined) {
-  return /^#[0-9a-f]{6}$/i.test(value?.trim() || "")
-    ? value!.trim()
-    : "#005744";
+const ELO_CALENDAR_SLUG = "east-lothian-online";
+
+const ELO_CALENDAR_ACCENTS = [
+  "#005B4A", "#8B344A", "#284D83", "#725017", "#5D3E87",
+  "#165C6B", "#943A29", "#3B5E37", "#583D65", "#8A481E",
+  "#224A69", "#7E3665", "#3E5475", "#646027", "#394A92",
+  "#72353A", "#126052", "#513D79",
+] as const;
+
+const calendarDayFormatter = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Europe/London",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+function calendarLondonDayNumber(now: Date) {
+  const parts = calendarDayFormatter.formatToParts(now);
+  const value = (key: string) => Number(parts.find((part) => part.type === key)?.value);
+  return Math.floor(Date.UTC(value("year"), value("month") - 1, value("day")) / 86400000);
 }
 
-function formatTime(value: string | null) {
-  if (!value) return null;
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return null;
-  return `${String(date.getHours()).padStart(2, "0")}:${String(
-    date.getMinutes()
-  ).padStart(2, "0")}`;
+function isEloCalendarGroup(group?: GroupInfo | null) {
+  return group?.slug?.trim().toLowerCase() === ELO_CALENDAR_SLUG;
+}
+
+function calendarHash(value: string) {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 16777619);
+  }
+  return hash >>> 0;
+}
+
+function rotateCalendarLane<T>(items: T[], offset: number): T[] {
+  if (items.length < 2) return items;
+  const start = ((offset % items.length) + items.length) % items.length;
+  return [...items.slice(start), ...items.slice(0, start)];
+}
+
+function priority(post: CalendarPost) {
+  if (isEloCalendarGroup(post.group) ||
+      post.group?.name?.trim().toLowerCase() === "east lothian online") return 2;
+  if (post.group?.is_local_partner) return 0;
+  return 1;
+}
+
+function arrangeCalendarDay(dayPosts: CalendarPost[], date: string, dayNumber: number) {
+  const ordered = [...dayPosts].sort((a, b) => priority(a) - priority(b));
+  const slots: number[] = [];
+  ordered.forEach((post, index) => {
+    if (isEloCalendarGroup(post.group) && (post.type === "event" || post.type === "deal")) {
+      slots.push(index);
+    }
+  });
+
+  // Only the already-selected day's ELO event/deal slots can change.
+  const own = slots.map((index) => ordered[index]);
+  const salt = calendarHash(date);
+  const stableLane = (type: "event" | "deal") =>
+    own.filter((post) => post.type === type).sort((a, b) =>
+      calendarHash(date + ":" + a.id) - calendarHash(date + ":" + b.id) ||
+      a.id.localeCompare(b.id)
+    );
+  const events = rotateCalendarLane(stableLane("event"), dayNumber + salt);
+  const deals = rotateCalendarLane(stableLane("deal"), dayNumber + salt);
+  const lanes = (dayNumber + salt) % 2 === 0 ? [events, deals] : [deals, events];
+  let slot = 0;
+  for (let index = 0; index < Math.max(events.length, deals.length); index += 1) {
+    for (const lane of lanes) {
+      if (lane[index]) ordered[slots[slot++]] = lane[index];
+    }
+  }
+
+  let ownIndex = 0;
+  const size = ELO_CALENDAR_ACCENTS.length;
+  const offset = ((dayNumber % size) + size) % size;
+  return ordered.map((post) => ({
+    post,
+    accent: isEloCalendarGroup(post.group)
+      ? ELO_CALENDAR_ACCENTS[(offset + ownIndex++) % size]
+      : undefined,
+  }));
 }
 
 export default function CalendarPage() {
@@ -75,6 +146,7 @@ export default function CalendarPage() {
   const [today, setToday] = useState<Date | null>(null);
   const [currentDate, setCurrentDate] = useState<Date | null>(null);
   const [selectedDay, setSelectedDay] = useState<number | null>(null);
+  const [rotationDay, setRotationDay] = useState<number | null>(null);
 
   const [posts, setPosts] = useState<CalendarPost[]>([]);
   const [loading, setLoading] = useState(true);
@@ -86,6 +158,15 @@ export default function CalendarPage() {
     setToday(now);
     setCurrentDate(new Date(now.getFullYear(), now.getMonth(), 1));
     setSelectedDay(now.getDate());
+    setRotationDay(calendarLondonDayNumber(now));
+
+    const updateRotationDay = () => setRotationDay(calendarLondonDayNumber(new Date()));
+    const timer = window.setInterval(updateRotationDay, 30_000);
+    window.addEventListener("focus", updateRotationDay);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", updateRotationDay);
+    };
   }, []);
 
   const year = currentDate?.getFullYear() ?? null;
@@ -191,7 +272,7 @@ export default function CalendarPage() {
         if (groupIds.length > 0) {
           const { data: groupData, error: groupError } = await supabase
             .from("groups")
-            .select("id,name,is_local_partner,brand_color")
+            .select("id,name,slug,is_local_partner,brand_color")
             .in("id", groupIds);
 
           if (groupError) throw groupError;
@@ -261,20 +342,10 @@ export default function CalendarPage() {
     [dateString, datesForPost, isPast, posts]
   );
 
-  function priority(post: CalendarPost) {
-    const name = post.group?.name?.trim().toLowerCase() ?? "";
-
-    if (name === "east lothian online") return 2;
-    if (post.group?.is_local_partner) return 0;
-    return 1;
-  }
-
   const selectedPosts = useMemo(() => {
-    if (selectedDay === null) return [];
-    return [...postsForDay(selectedDay)].sort(
-      (a, b) => priority(a) - priority(b)
-    );
-  }, [postsForDay, selectedDay]);
+    if (selectedDay === null || rotationDay === null) return [];
+    return arrangeCalendarDay(postsForDay(selectedDay), dateString(selectedDay), rotationDay);
+  }, [dateString, postsForDay, rotationDay, selectedDay]);
 
   function previousMonth() {
     if (!canGoPrevious() || year === null || month === null || !today) return;
@@ -465,10 +536,11 @@ export default function CalendarPage() {
               </section>
             ) : (
               <div className="elo-calendar-post-list">
-                {selectedPosts.map((post) => (
+                {selectedPosts.map(({ post, accent }) => (
                   <WebFeedPostCard
                     key={post.id}
                     post={post}
+                    accent={accent}
                     onClick={() =>
                       router.push(
                         `/posts/${encodeURIComponent(

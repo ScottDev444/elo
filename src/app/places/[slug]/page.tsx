@@ -81,6 +81,79 @@ type OwnerPage = {
     | null;
 };
 
+const AUTOMATED_PLACE_NOTICE =
+  /(?:^|[ \t\n]+)Automated Place listing\s*\|\s*If your organisation looks after this place, get in touch about taking over the listing\.?$/i;
+
+type DescriptionBlock =
+  | { kind: "paragraph" | "heading"; text: string }
+  | { kind: "list"; items: string[] };
+
+function formatPlaceDescription(value: string) {
+  let copy = value.replace(/\r\n?/g, "\n").trim();
+  let notice: string | undefined;
+  // Some older listings append the standard notice inline or repeat it.
+  for (let match = copy.match(AUTOMATED_PLACE_NOTICE); match; match = copy.match(AUTOMATED_PLACE_NOTICE)) {
+    notice ??= match[0].trim();
+    copy = copy.slice(0, match.index).trimEnd();
+  }
+
+  const blocks: DescriptionBlock[] = [];
+  let paragraph: string[] = [];
+  let bullets: string[] = [];
+  const flushParagraph = () => {
+    if (paragraph.length) blocks.push({ kind: "paragraph", text: paragraph.join("\n") });
+    paragraph = [];
+  };
+  const flushBullets = () => {
+    if (bullets.length) blocks.push({ kind: "list", items: bullets });
+    bullets = [];
+  };
+
+  for (const raw of copy.split("\n")) {
+    const line = raw.trim();
+    const bullet = /^(?:[-*•▪◦–])\s+(.+)$/.exec(line);
+    if (bullet) {
+      flushParagraph();
+      bullets.push(bullet[1]);
+    } else if (!line) {
+      flushParagraph();
+      flushBullets();
+    } else if (/^(?:#{1,3}\s+)?(?:\*\*)?good to know\s*:?(?:\*\*)?\s*:?$/i.test(line)) {
+      flushParagraph();
+      flushBullets();
+      blocks.push({ kind: "heading", text: "Good to know" });
+    } else {
+      flushBullets();
+      paragraph.push(line);
+    }
+  }
+  flushParagraph();
+  flushBullets();
+
+  return { blocks, notice };
+}
+
+function PlaceDescription({ text }: { text: string }) {
+  const { blocks, notice } = formatPlaceDescription(text);
+
+  return (
+    <div className="elo-place-view-description">
+      {blocks.map((block, index) => {
+        if (block.kind === "list") {
+          return (
+            <ul key={index}>
+              {block.items.map((item, itemIndex) => <li key={itemIndex}>{item}</li>)}
+            </ul>
+          );
+        }
+        if (block.kind === "heading") return <h3 key={index}>{block.text}</h3>;
+        return <p key={index}>{block.text}</p>;
+      })}
+      {notice && <p className="elo-place-view-description-notice">{notice}</p>}
+    </div>
+  );
+}
+
 const DAY_ROWS = [
   ["monday", "Monday"],
   ["tuesday", "Tuesday"],
@@ -1156,7 +1229,7 @@ export default function PlaceViewPage() {
           </div>
         </button>
 
-        {place.description && (
+        {place.description?.trim() && (
           <section className="elo-place-view-section">
             <div className="elo-place-view-section-eyebrow">
               ABOUT
@@ -1166,9 +1239,7 @@ export default function PlaceViewPage() {
               About this Place
             </h2>
 
-            <p className="elo-place-view-description">
-              {place.description}
-            </p>
+            <PlaceDescription text={place.description} />
           </section>
         )}
 
@@ -1899,10 +1970,45 @@ const styles = `
   }
 
   .elo-place-view-description {
+    display: grid;
+    gap: 12px;
     margin: 12px 0 0;
     color: #40504A;
     font-size: 15px;
     line-height: 23px;
+    overflow-wrap: anywhere;
+  }
+
+  .elo-place-view-description p,
+  .elo-place-view-description ul,
+  .elo-place-view-description h3 {
+    margin: 0;
+  }
+
+  .elo-place-view-description p {
+    white-space: pre-line;
+  }
+
+  .elo-place-view-description h3 {
+    color: #16231F;
+    font-size: 15px;
+    font-weight: 750;
+  }
+
+  .elo-place-view-description ul {
+    list-style: disc outside;
+    padding-inline-start: 1.4em;
+  }
+
+  .elo-place-view-description li + li {
+    margin-top: 4px;
+  }
+
+  .elo-place-view-description-notice {
+    border-top: 1px solid #D9DFDC;
+    padding-top: 12px;
+    font-size: 13px;
+    line-height: 20px;
   }
 
   .elo-place-view-location-card {

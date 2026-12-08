@@ -266,10 +266,12 @@ import {
   WebFeedStyles,
   WebPlaceCard,
   type FeedPost,
-  type GroupInfo,
+  type GroupInfo as CardGroupInfo,
   type Place,
 } from "@/components/WebFeedItems";
 import { createClient } from "@/lib/supabase/client";
+
+type GroupInfo = CardGroupInfo & { slug?: string | null };
 
 type FeaturedItem = {
   id: string;
@@ -288,6 +290,7 @@ type FeedItem =
       key: string;
       kind: "event" | "deal" | "update" | "popup" | "advert";
       post: FeedPost;
+      accent?: string;
       dateHeadingKey: string | null;
     }
   | {
@@ -426,8 +429,93 @@ function isActiveAdvert(post: FeedPost, now: Date) {
   return true;
 }
 
+const ELO_FEED_SLUG = "east-lothian-online";
+
+// Dark, accessible accents: the existing card renderer keeps its white text
+// and publisher name. The override is only applied by the main web feed.
+const ELO_FEED_ACCENTS = [
+  "#005B4A", "#8B344A", "#284D83", "#725017", "#5D3E87",
+  "#165C6B", "#943A29", "#3B5E37", "#583D65", "#8A481E",
+  "#224A69", "#7E3665", "#3E5475", "#646027", "#394A92",
+  "#72353A", "#126052", "#513D79",
+] as const;
+
+const feedDayFormatter = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Europe/London",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+function feedLondonDayNumber(now: Date) {
+  const parts = feedDayFormatter.formatToParts(now);
+  const value = (key: string) => Number(parts.find((part) => part.type === key)?.value);
+  return Math.floor(Date.UTC(value("year"), value("month") - 1, value("day")) / 86400000);
+}
+
+function isEloFeedGroup(group?: GroupInfo | null) {
+  return group?.slug?.trim().toLowerCase() === ELO_FEED_SLUG;
+}
+
+function feedHash(value: string) {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 16777619);
+  }
+  return hash >>> 0;
+}
+
+function rotateFeedLane<T>(items: T[], offset: number): T[] {
+  if (items.length < 2) return items;
+  const start = ((offset % items.length) + items.length) % items.length;
+  return [...items.slice(start), ...items.slice(0, start)];
+}
+
+function mixEloBackboneByDay(posts: FeedPost[], now: Date, dayNumber: number) {
+  const positionsByDate = new Map<string, number[]>();
+
+  posts.forEach((post, index) => {
+    if (!isEloFeedGroup(post.group)) return;
+    const date = getNextDate(post, now);
+    if (!date) return;
+    const positions = positionsByDate.get(date);
+    if (positions) positions.push(index);
+    else positionsByDate.set(date, [index]);
+  });
+
+  const mixed = [...posts];
+  for (const [date, positions] of positionsByDate) {
+    if (positions.length < 2) continue;
+    const own = positions.map((index) => posts[index]);
+    const daySalt = feedHash(date);
+    const stableLane = (lane: FeedPost[]) => lane.sort((a, b) =>
+      feedHash(date + ":" + a.id) - feedHash(date + ":" + b.id) || a.id.localeCompare(b.id)
+    );
+    const events = rotateFeedLane(stableLane(own.filter((post) => post.type !== "deal")), dayNumber + daySalt);
+    const deals = rotateFeedLane(stableLane(own.filter((post) => post.type === "deal")), dayNumber + daySalt);
+    const lanes = (dayNumber + daySalt) % 2 === 0 ? [events, deals] : [deals, events];
+    const ordered: FeedPost[] = [];
+    for (let index = 0; index < Math.max(events.length, deals.length); index += 1) {
+      for (const lane of lanes) if (lane[index]) ordered.push(lane[index]);
+    }
+    positions.forEach((slot, index) => { mixed[slot] = ordered[index]; });
+  }
+  return mixed;
+}
+
+function withEloFeedAccents(items: FeedItem[], dayNumber: number): FeedItem[] {
+  let ownIndex = 0;
+  const offset = ((dayNumber % ELO_FEED_ACCENTS.length) + ELO_FEED_ACCENTS.length) % ELO_FEED_ACCENTS.length;
+  return items.map((item) => {
+    if (item.kind === "place" || item.kind === "advert" || !isEloFeedGroup(item.post.group)) return item;
+    const accent = ELO_FEED_ACCENTS[(offset + ownIndex) % ELO_FEED_ACCENTS.length];
+    ownIndex += 1;
+    return { ...item, accent };
+  });
+}
+
 function itemPriority(group?: GroupInfo | null) {
-  if (group?.name?.trim().toLowerCase() === "east lothian online") return 2;
+  if (isEloFeedGroup(group) || group?.name?.trim().toLowerCase() === "east lothian online") return 2;
   if (group?.is_local_partner) return 0;
   return 1;
 }
@@ -571,6 +659,7 @@ function buildMixedFeed({
   adverts: FeedPost[];
   now: Date;
 }) {
+  const dayNumber = feedLondonDayNumber(now);
   const sortedBackbone = [...backbone]
     .filter((post) => getNextDate(post, now) !== null)
     .sort((a, b) => compareBackbonePosts(a, b, now));
@@ -593,7 +682,7 @@ function buildMixedFeed({
 
   let previousBackboneDate: string | null = null;
 
-  const backboneItems: FeedItem[] = sortedBackbone.map((post) => {
+  const backboneItems: FeedItem[] = mixEloBackboneByDay(sortedBackbone, now, dayNumber).map((post) => {
     const dateKey = getNextDate(post, now);
     const dateHeadingKey =
       dateKey && dateKey !== previousBackboneDate ? dateKey : null;
@@ -701,7 +790,7 @@ function buildMixedFeed({
     }
   });
 
-  return finalFeed;
+  return withEloFeedAccents(finalFeed, dayNumber);
 }
 
 function FeaturedFeed() {
@@ -925,7 +1014,7 @@ function HomeFeedApp() {
       if (groupIds.length > 0) {
         const { data: groupData, error: groupError } = await supabase
           .from("groups")
-          .select("id,name,is_local_partner,brand_color")
+          .select("id,name,slug,is_local_partner,brand_color")
           .in("id", groupIds);
 
         if (groupError) throw groupError;
@@ -1000,7 +1089,7 @@ function HomeFeedApp() {
                 {item.kind === "place" ? (
                   <WebPlaceCard place={item.place} />
                 ) : (
-                  <WebFeedPostCard post={item.post} />
+                  <WebFeedPostCard post={item.post} accent={item.accent} />
                 )}
               </AnimatedWebFeedItem>
             </div>
